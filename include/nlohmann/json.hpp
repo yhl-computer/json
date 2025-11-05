@@ -30,6 +30,7 @@
 #include <string> // string, stoi, to_string
 #include <utility> // declval, forward, move, pair, swap
 #include <vector> // vector
+#include <regex> // regex
 
 #include <nlohmann/adl_serializer.hpp>
 #include <nlohmann/byte_container_with_subtype.hpp>
@@ -5382,5 +5383,368 @@ inline void swap(nlohmann::NLOHMANN_BASIC_JSON_TPL& j1, nlohmann::NLOHMANN_BASIC
 #endif
 
 #include <nlohmann/detail/macro_unscope.hpp>
+
+///////////////////////
+// JSON Schema support //
+///////////////////////
+
+namespace nlohmann
+{
+    /*!
+    @brief Validate a JSON value against a JSON Schema (draft-2020-12)
+    @param schema The JSON Schema to validate against
+    @param value The JSON value to validate
+    @param error_message Output parameter to store the error message if validation fails
+    @return true if the value is valid against the schema, false otherwise
+    */
+    NLOHMANN_BASIC_JSON_TPL_DECLARATION
+    bool validate(const NLOHMANN_BASIC_JSON_TPL& schema, const NLOHMANN_BASIC_JSON_TPL& value, std::string& error_message)
+    {
+        // First, validate the schema itself against draft-2020-12 constraints
+        // For simplicity, we'll check some basic schema constraints here
+        if (!schema.is_object())
+        {
+            error_message = "Schema must be an object";
+            return false;
+        }
+
+        // Check if schema has a "$schema" field pointing to draft-2020-12
+        if (schema.contains("$schema"))
+        {
+            const auto& schema_uri = schema.at("$schema");
+            if (!schema_uri.is_string() || schema_uri.get<std::string>() != "https://json-schema.org/draft/2020-12/schema")
+            {
+                error_message = "Schema must use draft-2020-12 version";
+                return false;
+            }
+        }
+
+        // Recursive validation function
+        auto validate_recursive = [&error_message](const NLOHMANN_BASIC_JSON_TPL& current_schema, const NLOHMANN_BASIC_JSON_TPL& current_value, const std::string& path = "") -> bool
+        {
+            // Type validation
+            if (current_schema.contains("type"))
+            {
+                const auto& type_schema = current_schema.at("type");
+                std::string expected_type;
+                
+                if (type_schema.is_string())
+                {
+                    expected_type = type_schema.get<std::string>();
+                }
+                else if (type_schema.is_array())
+                {
+                    // Handle multiple types
+                    bool type_match = false;
+                    for (const auto& t : type_schema)
+                    {
+                        if (t.is_string())
+                        {
+                            expected_type = t.get<std::string>();
+                            if ((expected_type == "string" && current_value.is_string()) ||
+                                (expected_type == "number" && current_value.is_number()) ||
+                                (expected_type == "integer" && (current_value.is_number_integer() || current_value.is_number_unsigned())) ||
+                                (expected_type == "boolean" && current_value.is_boolean()) ||
+                                (expected_type == "null" && current_value.is_null()) ||
+                                (expected_type == "object" && current_value.is_object()) ||
+                                (expected_type == "array" && current_value.is_array()))
+                            {
+                                type_match = true;
+                                break;
+                            }
+                        }
+                    }
+                    
+                    if (!type_match)
+                    {
+                        error_message = "Type mismatch at path '" + path + "'";
+                        return false;
+                    }
+                    
+                    // Continue with other validations
+                }
+                else
+                {
+                    error_message = "Invalid 'type' field in schema at path '" + path + "'";
+                    return false;
+                }
+                
+                if (type_schema.is_string())
+                {
+                    if ((expected_type == "string" && !current_value.is_string()) ||
+                        (expected_type == "number" && !current_value.is_number()) ||
+                        (expected_type == "integer" && !(current_value.is_number_integer() || current_value.is_number_unsigned())) ||
+                        (expected_type == "boolean" && !current_value.is_boolean()) ||
+                        (expected_type == "null" && !current_value.is_null()) ||
+                        (expected_type == "object" && !current_value.is_object()) ||
+                        (expected_type == "array" && !current_value.is_array()))
+                    {
+                        error_message = "Type mismatch at path '" + path + "': expected " + expected_type + ", got " + current_value.type_name();
+                        return false;
+                    }
+                }
+            }
+
+            // Object validation
+            if (current_schema.contains("properties"))
+            {
+                const auto& properties = current_schema.at("properties");
+                if (!properties.is_object())
+                {
+                    error_message = "'properties' must be an object at path '" + path + "'";
+                    return false;
+                }
+                
+                if (current_value.is_object())
+                {
+                    for (const auto& [prop_name, prop_schema] : properties.items())
+                    {
+                        std::string prop_path = path.empty() ? prop_name : path + "." + prop_name;
+                        if (current_value.contains(prop_name))
+                        {
+                            if (!validate_recursive(prop_schema, current_value.at(prop_name), prop_path))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Required fields validation
+            if (current_schema.contains("required"))
+            {
+                const auto& required = current_schema.at("required");
+                if (!required.is_array())
+                {
+                    error_message = "'required' must be an array at path '" + path + "'";
+                    return false;
+                }
+                
+                if (current_value.is_object())
+                {
+                    for (const auto& req_field : required)
+                    {
+                        if (!req_field.is_string())
+                        {
+                            error_message = "'required' array must contain strings at path '" + path + "'";
+                            return false;
+                        }
+                        
+                        const std::string field_name = req_field.get<std::string>();
+                        if (!current_value.contains(field_name))
+                        {
+                            error_message = "Required field '" + field_name + "' missing at path '" + path + "'";
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            // Minimum and maximum validation for numbers
+            if (current_value.is_number())
+            {
+                double num_value = current_value.get<double>();
+                
+                if (current_schema.contains("minimum"))
+                {
+                    const auto& minimum = current_schema.at("minimum");
+                    if (!minimum.is_number())
+                    {
+                        error_message = "'minimum' must be a number at path '" + path + "'";
+                        return false;
+                    }
+                    
+                    if (num_value < minimum.get<double>())
+                    {
+                        error_message = "Value at path '" + path + "' is less than minimum: " + std::to_string(minimum.get<double>());
+                        return false;
+                    }
+                }
+                
+                if (current_schema.contains("maximum"))
+                {
+                    const auto& maximum = current_schema.at("maximum");
+                    if (!maximum.is_number())
+                    {
+                        error_message = "'maximum' must be a number at path '" + path + "'";
+                        return false;
+                    }
+                    
+                    if (num_value > maximum.get<double>())
+                    {
+                        error_message = "Value at path '" + path + "' is greater than maximum: " + std::to_string(maximum.get<double>());
+                        return false;
+                    }
+                }
+            }
+
+            // String length validation
+            if (current_value.is_string())
+            {
+                const std::string& str_value = current_value.get<std::string>();
+                const std::size_t str_length = str_value.size();
+                
+                if (current_schema.contains("minLength"))
+                {
+                    const auto& min_length = current_schema.at("minLength");
+                    if (!min_length.is_number_unsigned())
+                    {
+                        error_message = "'minLength' must be a non-negative integer at path '" + path + "'";
+                        return false;
+                    }
+                    
+                    if (str_length < min_length.get<std::size_t>())
+                    {
+                        error_message = "String at path '" + path + "' is shorter than minimum length: " + std::to_string(min_length.get<std::size_t>());
+                        return false;
+                    }
+                }
+                
+                if (current_schema.contains("maxLength"))
+                {
+                    const auto& max_length = current_schema.at("maxLength");
+                    if (!max_length.is_number_unsigned())
+                    {
+                        error_message = "'maxLength' must be a non-negative integer at path '" + path + "'";
+                        return false;
+                    }
+                    
+                    if (str_length > max_length.get<std::size_t>())
+                    {
+                        error_message = "String at path '" + path + "' is longer than maximum length: " + std::to_string(max_length.get<std::size_t>());
+                        return false;
+                    }
+                }
+
+                // String format validation
+                if (current_schema.contains("format"))
+                {
+                    const auto& format = current_schema.at("format");
+                    if (!format.is_string())
+                    {
+                        error_message = "'format' must be a string at path '" + path + "'";
+                        return false;
+                    }
+                    
+                    const std::string format_value = format.get<std::string>();
+                    
+                    // Basic format validation using regex
+                    if (format_value == "email")
+                    {
+                        // Simple email regex (not fully RFC compliant but sufficient for example)
+                        const std::regex email_regex(R"(^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$)");
+                        if (!std::regex_match(str_value, email_regex))
+                        {
+                            error_message = "Invalid email format at path '" + path + "'";
+                            return false;
+                        }
+                    }
+                    else if (format_value == "uri")
+                    {
+                        // Simple URI regex
+                        const std::regex uri_regex(R"(^[a-zA-Z][a-zA-Z0-9+.-]*://[^\s]*$)");
+                        if (!std::regex_match(str_value, uri_regex))
+                        {
+                            error_message = "Invalid URI format at path '" + path + "'";
+                            return false;
+                        }
+                    }
+                    else if (format_value == "date")
+                    {
+                        // Simple date regex (YYYY-MM-DD)
+                        const std::regex date_regex(R"(^\d{4}-\d{2}-\d{2}$)");
+                        if (!std::regex_match(str_value, date_regex))
+                        {
+                            error_message = "Invalid date format at path '" + path + "' (expected YYYY-MM-DD)";
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            // Array validation
+            if (current_value.is_array())
+            {
+                const auto& array_value = current_value.get<std::vector<NLOHMANN_BASIC_JSON_TPL>>();
+                const std::size_t array_size = array_value.size();
+                
+                // Array length validation
+                if (current_schema.contains("minItems"))
+                {
+                    const auto& min_items = current_schema.at("minItems");
+                    if (!min_items.is_number_unsigned())
+                    {
+                        error_message = "'minItems' must be a non-negative integer at path '" + path + "'";
+                        return false;
+                    }
+                    
+                    if (array_size < min_items.get<std::size_t>())
+                    {
+                        error_message = "Array at path '" + path + "' has fewer items than minimum: " + std::to_string(min_items.get<std::size_t>());
+                        return false;
+                    }
+                }
+                
+                if (current_schema.contains("maxItems"))
+                {
+                    const auto& max_items = current_schema.at("maxItems");
+                    if (!max_items.is_number_unsigned())
+                    {
+                        error_message = "'maxItems' must be a non-negative integer at path '" + path + "'";
+                        return false;
+                    }
+                    
+                    if (array_size > max_items.get<std::size_t>())
+                    {
+                        error_message = "Array at path '" + path + "' has more items than maximum: " + std::to_string(max_items.get<std::size_t>());
+                        return false;
+                    }
+                }
+                
+                // Array items validation
+                if (current_schema.contains("items"))
+                {
+                    const auto& items_schema = current_schema.at("items");
+                    for (std::size_t i = 0; i < array_size; ++i)
+                    {
+                        std::string item_path = path.empty() ? "[" + std::to_string(i) + "]" : path + "[" + std::to_string(i) + "]";
+                        if (!validate_recursive(items_schema, array_value[i], item_path))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            // Additional properties validation
+            if (current_schema.contains("additionalProperties"))
+            {
+                const auto& additional_properties = current_schema.at("additionalProperties");
+                
+                if (additional_properties.is_boolean() && !additional_properties.get<bool>())
+                {
+                    if (current_value.is_object() && current_schema.contains("properties"))
+                    {
+                        const auto& properties = current_schema.at("properties");
+                        for (const auto& [prop_name, _] : current_value.items())
+                        {
+                            if (!properties.contains(prop_name))
+                            {
+                                error_message = "Additional property '" + prop_name + "' not allowed at path '" + path + "'";
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            return true;
+        };
+
+        // Start recursive validation
+        return validate_recursive(schema, value);
+    }
+}
 
 #endif  // INCLUDE_NLOHMANN_JSON_HPP_
